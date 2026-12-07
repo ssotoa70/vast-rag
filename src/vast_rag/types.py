@@ -4,6 +4,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
+from vast_rag.core.versions import source_version
+
 
 @dataclass
 class ParsedDocument:
@@ -60,11 +62,20 @@ class SearchResult:
     score: float
     category: Literal["vast-data", "general-tech"]
 
+    source_path: str | None = None
+    chunk_id: str | None = None
+
+    @property
+    def version(self) -> str:
+        return source_version(self.source_path)
+
     def to_dict(self) -> dict:
         """Convert to dictionary for JSON serialization."""
         return {
             "text": self.text,
             "source": self.source,
+            "source_path": self.source_path,
+            "version": self.version,
             "page": self.page,
             "section": self.section,
             "score": round(self.score, 3),

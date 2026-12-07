@@ -78,11 +78,16 @@ def test_embedding_service_batch_encode(embedding_service, sample_chunks):
         assert emb.shape[0] == embedding_service.embedding_dim
 
 
-def test_embedding_service_semantic_similarity(embedding_service):
+def test_embedding_service_semantic_similarity(embedding_service, mock_model):
     """Test that similar texts have higher similarity."""
     text1 = "Python is a programming language."
     text2 = "Python is used for coding."
     text3 = "The weather is nice today."
+
+    vectors = dict(zip((text1, text2, text3), np.pad(
+        [[1.0, 0.0], [0.8, 0.6], [0.0, 1.0]], ((0, 0), (0, 382)),
+    )))
+    mock_model.encode.side_effect = lambda text, **kwargs: vectors[text]
 
     emb1 = embedding_service.encode_text(text1)
     emb2 = embedding_service.encode_text(text2)

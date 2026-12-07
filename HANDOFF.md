@@ -34,6 +34,18 @@ MCP server for semantic search over VAST Data and general technical documentatio
 
 ## Test Status
 
+Run the complete integration suite with the project virtualenv:
+
+```bash
+.venv/bin/python tests/run_integration.py
+```
+
+On the affected macOS setup, running every integration file in one pytest
+process can exit 133 with a native allocator trap. The runner isolates each
+file in a fresh interpreter, uses disposable index paths, and propagates the
+first failure. Coverage is disabled for this runner. Run unit tests separately.
+
+
 ```
 E2E:         15 passed (tests/integration/test_e2e_pipeline.py)
 Integration: 17 passed (tests/integration/test_indexer.py)
@@ -52,9 +64,11 @@ Known issues:
 - **Python:** 3.12.12 (avoid 3.13 — malloc crash-loop in native extensions)
 - **macOS:** Tested on macOS 26 Tahoe (25C56) — includes xzone malloc workarounds
 - **Embedding model:** BAAI/bge-base-en-v1.5 (768-dim)
-- **Vector DB:** ChromaDB with dual collections (vast-data, general-tech)
+- **Retrieval:** ChromaDB vectors plus SQLite FTS5, fused with RRF. Secondary sessions use SQLite for read-only vector and lexical queries.
 - **Docs watched:** ~/projects/RAG/
-- **Data stored:** ~/.claude/rag-data/
+- **Data stored:** ~/.claude/rag-data/v2/ (chroma_db, fts.sqlite, file_hashes.json)
+- **Writer:** One session holds v2/writer.lock and runs the watcher. Start a hybrid writer to backfill an older v2 index before restarting readers.
+- **Rebuild and rollback:** Rebuild with one writer in a fresh RAG_DATA_PATH. For pre-v2 rollback, restore the old executable and original data root. See [README](README.md#rebuild-and-rollback).
 
 ## Post-completion Fixes (2026-02-16)
 
@@ -100,7 +114,7 @@ src/vast_rag/
 ├── config.py               # Configuration (Pydantic + env vars)
 ├── types.py                # Type definitions
 ├── core/
-│   ├── chunker.py          # Semantic chunking (tiktoken)
+│   ├── chunker.py          # Chunking with the BGE tokenizer
 │   ├── embeddings.py       # bge-base-en-v1.5 (768-dim)
 │   ├── hash_index.py       # SHA-256 change detection
 │   ├── vector_store.py     # ChromaDB dual collections

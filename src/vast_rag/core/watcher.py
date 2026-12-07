@@ -5,7 +5,9 @@ import time
 from pathlib import Path
 from typing import Callable, Literal, Optional
 from watchdog.observers import Observer
-from watchdog.events import FileSystemEventHandler, FileSystemEvent
+from watchdog.events import (DirCreatedEvent, DirDeletedEvent, FileCreatedEvent,
+                             FileDeletedEvent, FileSystemEvent,
+                             FileSystemEventHandler, FileMovedEvent)
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +42,9 @@ class DocumentEventHandler(FileSystemEventHandler):
         }
 
         # Debouncing state
-        self._pending_events: dict[str, tuple[FileSystemEvent, float]] = {}
+        self._pending_events: dict[str, FileSystemEvent] = {}
+        self._generation = 0
+        self._closed = False
         self._debounce_timer: Optional[threading.Timer] = None
         self._lock = threading.Lock()
 
@@ -56,10 +60,15 @@ class DocumentEventHandler(FileSystemEventHandler):
 
     def on_deleted(self, event: FileSystemEvent) -> None:
         """Handle file deletion events."""
-        if not event.is_directory:
-            logger.info(f"File deleted: {event.src_path}")
-            # Note: We could handle deletions from the vector store here
-            # For now, we just log them
+        self._schedule_event(event)
+
+    def on_moved(self, event: FileMovedEvent) -> None:
+        deleted, created = ((DirDeletedEvent, DirCreatedEvent) if event.is_directory
+                            else (FileDeletedEvent, FileCreatedEvent))
+        if event.src_path:
+            self._schedule_event(deleted(event.src_path))
+        if event.dest_path:
+            self._schedule_event(created(event.dest_path))
 
     def _schedule_event(self, event: FileSystemEvent) -> None:
         """Schedule event for processing after debounce period.
@@ -70,13 +79,15 @@ class DocumentEventHandler(FileSystemEventHandler):
         file_path = Path(event.src_path)
 
         # Check if file extension is allowed
-        if file_path.suffix.lower() not in self.allowed_extensions:
+        if not event.is_directory and file_path.suffix.lower() not in self.allowed_extensions:
             logger.debug(f"Ignoring unsupported file: {file_path}")
             return
 
         with self._lock:
-            # Store event with timestamp
-            self._pending_events[str(file_path)] = (event, time.time())
+            if self._closed:
+                return
+            self._pending_events[str(file_path)] = event
+            self._generation += 1
 
             # Cancel existing timer
             if self._debounce_timer:
@@ -84,23 +95,17 @@ class DocumentEventHandler(FileSystemEventHandler):
 
             # Start new timer
             self._debounce_timer = threading.Timer(
-                self.debounce_seconds, self._process_pending_events
+                self.debounce_seconds, self._process_pending_events, args=(self._generation,)
             )
             self._debounce_timer.start()
 
-    def _process_pending_events(self) -> None:
+    def _process_pending_events(self, generation: int) -> None:
         """Process all pending events after debounce period."""
         with self._lock:
-            current_time = time.time()
-            events_to_process = []
-
-            # Find events that have passed debounce period
-            for file_path, (event, timestamp) in list(self._pending_events.items()):
-                if current_time - timestamp >= self.debounce_seconds:
-                    events_to_process.append((Path(file_path), event))
-                    del self._pending_events[file_path]
-
-            # Clear timer
+            if self._closed or generation != self._generation:
+                return
+            events_to_process = [(Path(path), event) for path, event in self._pending_events.items()]
+            self._pending_events.clear()
             self._debounce_timer = None
 
         # Process events outside lock
@@ -113,6 +118,13 @@ class DocumentEventHandler(FileSystemEventHandler):
                 self.callback(file_path, event.event_type, category)
             except Exception as e:
                 logger.error(f"Error processing {file_path}: {e}", exc_info=True)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._pending_events.clear()
+            if self._debounce_timer is not None:
+                self._debounce_timer.cancel()
 
     def _categorize_document(
         self, file_path: Path
@@ -188,6 +200,7 @@ class FileWatcher:
 
     def stop(self) -> None:
         """Stop watching for file changes."""
+        self._event_handler.close()
         self._observer.stop()
         self._observer.join(timeout=5.0)
         logger.info(f"Stopped watching {self.watch_path}")

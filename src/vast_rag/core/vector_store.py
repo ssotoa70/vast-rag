@@ -110,7 +110,7 @@ class ChromaDBManager:
 
         for chunk, embedding in chunks_with_embeddings:
             # Create unique ID from source + chunk index
-            doc_id = f"{chunk.metadata['source_file']}_chunk_{chunk.chunk_index}"
+            doc_id = chunk.metadata.get("chunk_id") or f"{chunk.source_file}_chunk_{chunk.chunk_index}"
             ids.append(doc_id)
             embeddings.append(embedding.tolist())
             documents.append(chunk.text)
@@ -128,6 +128,8 @@ class ChromaDBManager:
             if chunk.metadata.get("section"):
                 metadata["section"] = chunk.metadata["section"]
 
+            if "source_path" in chunk.metadata:
+                metadata["source_path"] = chunk.metadata["source_path"]
             metadatas.append(metadata)
 
         # Upsert (add or update)
@@ -191,6 +193,8 @@ class ChromaDBManager:
                         section=metadata.get("section"),
                         score=similarity,
                         category=cat,  # type: ignore
+                        source_path=metadata.get("source_path"),
+                        chunk_id=results["ids"][0][i],
                     )
                     all_results.append(result)
 

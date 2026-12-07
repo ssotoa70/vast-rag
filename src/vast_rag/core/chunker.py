@@ -1,157 +1,66 @@
-"""Semantic chunking for documents."""
-import logging
+"""Chunk original text at model-token boundaries."""
+from functools import cached_property
 from typing import Literal
-import tiktoken
-from vast_rag.types import ParsedDocument, DocumentChunk
 
-logger = logging.getLogger(__name__)
+from transformers import AutoTokenizer
+from vast_rag.types import DocumentChunk, ParsedDocument
 
 
 class SemanticChunker:
-    """Chunks documents semantically with overlap."""
-
-    def __init__(self, chunk_size: int = 500, chunk_overlap: int = 50):
-        """Initialize chunker.
-
-        Args:
-            chunk_size: Target tokens per chunk
-            chunk_overlap: Overlap tokens between chunks
-        """
+    def __init__(
+        self,
+        chunk_size: int = 500,
+        chunk_overlap: int = 50,
+        model_name: str = "BAAI/bge-base-en-v1.5",
+    ):
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
-        self._tokenizer = tiktoken.get_encoding("cl100k_base")
+        self.model_name = model_name
+
+    @cached_property
+    def tokenizer(self):
+        return AutoTokenizer.from_pretrained(self.model_name, use_fast=True)
 
     def chunk_document(
-        self,
-        document: ParsedDocument,
-        category: Literal["vast-data", "general-tech"],
+        self, document: ParsedDocument, category: Literal["vast-data", "general-tech"],
     ) -> list[DocumentChunk]:
-        """Chunk a document into smaller pieces.
-
-        Args:
-            document: Parsed document to chunk
-            category: Document category for metadata
-
-        Returns:
-            List of document chunks with metadata
-        """
-        # For PDFs, chunk by page first if available
-        if document.format == "pdf" and "page_texts" in document.metadata:
-            return self._chunk_pdf(document, category)
-
-        # For other formats, chunk the full text
-        return self._chunk_text(
-            text=document.text,
-            source_file=document.source_path.name,
-            category=category,
-            sections=document.sections,
-        )
-
-    def _chunk_pdf(
-        self,
-        document: ParsedDocument,
-        category: Literal["vast-data", "general-tech"],
-    ) -> list[DocumentChunk]:
-        """Chunk PDF by pages to preserve page numbers."""
+        pages = document.metadata.get("page_texts") if document.format == "pdf" else None
         chunks = []
-        chunk_index = 0
-
-        page_texts = document.metadata["page_texts"]
-
-        for page_num, page_text in enumerate(page_texts, start=1):
-            # Chunk each page
-            page_chunks = self._chunk_text(
-                text=page_text,
-                source_file=document.source_path.name,
-                category=category,
-                sections=document.sections,
-                page_number=page_num,
-            )
-
-            # Update chunk indices
-            for chunk in page_chunks:
-                chunk.chunk_index = chunk_index
-                chunk_index += 1
-
-            chunks.extend(page_chunks)
-
+        for page, text in enumerate(pages if pages is not None else [document.text], 1):
+            for window in self._windows(text):
+                section = next((h for h in document.sections if h in window), None)
+                chunks.append(DocumentChunk(window, {
+                    "source_file": document.source_path.name,
+                    "category": category,
+                    "page_number": page if pages is not None else None,
+                    "section": section,
+                }, len(chunks)))
         return chunks
 
-    def _chunk_text(
-        self,
-        text: str,
-        source_file: str,
-        category: Literal["vast-data", "general-tech"],
-        sections: list[str],
-        page_number: int | None = None,
-    ) -> list[DocumentChunk]:
-        """Chunk text with overlap.
-
-        Args:
-            text: Text to chunk
-            source_file: Source filename
-            category: Document category
-            sections: Section headers from document
-            page_number: Optional page number
-
-        Returns:
-            List of chunks
-        """
-        # Tokenize
-        tokens = self._tokenizer.encode(text)
-
-        if len(tokens) <= self.chunk_size:
-            # Document fits in one chunk
-            metadata = {
-                "source_file": source_file,
-                "category": category,
-                "page_number": page_number,
-                "section": sections[0] if sections else None,
-            }
-            return [
-                DocumentChunk(
-                    text=text,
-                    metadata=metadata,
-                    chunk_index=0,
-                )
-            ]
-
-        chunks = []
+    def _windows(self, text: str):
+        if not text.strip():
+            return
+        tokenizer = self.tokenizer
+        budget = min(self.chunk_size, tokenizer.model_max_length, 512)
+        capacity = budget - tokenizer.num_special_tokens_to_add(pair=False)
+        offsets = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True,
+                            verbose=False)["offset_mapping"]
+        if not offsets:
+            return
         start = 0
-        chunk_index = 0
-
-        while start < len(tokens):
-            # Get chunk with overlap
-            end = start + self.chunk_size
-            chunk_tokens = tokens[start:end]
-
-            # Decode back to text
-            chunk_text = self._tokenizer.decode(chunk_tokens)
-
-            metadata = {
-                "source_file": source_file,
-                "category": category,
-                "page_number": page_number,
-                "section": self._find_section(chunk_text, sections),
-            }
-
-            chunks.append(
-                DocumentChunk(
-                    text=chunk_text.strip(),
-                    metadata=metadata,
-                    chunk_index=chunk_index,
-                )
-            )
-
-            # Move to next chunk with overlap
-            start = end - self.chunk_overlap
-            chunk_index += 1
-
-        return chunks
-
-    def _find_section(self, text: str, sections: list[str]) -> str | None:
-        """Find which section this text belongs to."""
-        for section in sections:
-            if section in text:
-                return section
-        return None
+        while start < len(offsets):
+            end = min(start + capacity, len(offsets))
+            left = 0 if start == 0 else offsets[start][0]
+            while end > start:
+                right = len(text) if end == len(offsets) else offsets[end - 1][1]
+                window = text[left:right].strip()
+                if len(tokenizer.encode(window, add_special_tokens=True)) <= budget:
+                    break
+                end -= 1
+            if end == start:
+                raise ValueError("Could not fit a token window within the embedding budget")
+            if window:
+                yield window
+            if end == len(offsets):
+                break
+            start = end - min(self.chunk_overlap, end - start - 1)

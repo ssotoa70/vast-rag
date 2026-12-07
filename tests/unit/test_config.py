@@ -10,7 +10,7 @@ def test_config_defaults():
     assert config.chunk_size == 500
     assert config.chunk_overlap == 50
     assert config.embedding_model == "BAAI/bge-base-en-v1.5"
-    assert config.batch_size == 32
+    assert config.batch_size == 16
 
 
 def test_config_from_env(monkeypatch):

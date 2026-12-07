@@ -65,3 +65,14 @@ def test_chunker_respects_token_limits():
     for chunk in chunks:
         token_count = len(chunk.text.split())  # Rough token count
         assert token_count <= 120  # Some margin for token counting differences
+
+
+def test_uses_bge_special_token_budget_with_original_punctuation():
+    chunker = SemanticChunker(chunk_size=120, chunk_overlap=20)
+    text = " ".join(["clush -g cnodes ./config.json 中文"] * 200)
+    document = ParsedDocument(text, {}, "text", Path("commands.txt"))
+    chunks = chunker.chunk_document(document, "general-tech")
+    assert len(chunks) > 1
+    assert "clush -g cnodes ./config.json" in chunks[0].text
+    assert all(len(chunker.tokenizer.encode(chunk.text, add_special_tokens=True)) <= 120
+               for chunk in chunks)
