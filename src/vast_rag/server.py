@@ -40,6 +40,7 @@ from mcp import types
 
 from vast_rag.config import get_config, Config
 from vast_rag.indexer import DocumentIndexer
+from vast_rag.core.versions import UnavailableVersionError, requested_versions
 
 logger = logging.getLogger("vast_rag")
 
@@ -48,11 +49,8 @@ logger = logging.getLogger("vast_rag")
 # Logging setup
 # ---------------------------------------------------------------------------
 
-def configure_logging(config: Config) -> None:
+def configure_logging(config: Config, *, write_file: bool = True) -> None:
     """Set up structured logging with optional file rotation."""
-    log_dir = config.data_path / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-
     fmt = logging.Formatter(
         "[%(asctime)s] [%(levelname)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
@@ -63,19 +61,18 @@ def configure_logging(config: Config) -> None:
     console.setFormatter(fmt)
     console.setLevel(logging.INFO)
 
-    # Rotating file handler
-    file_handler = logging.handlers.RotatingFileHandler(
-        log_dir / "vast-rag.log",
-        maxBytes=10 * 1024 * 1024,  # 10 MB
-        backupCount=5,
-    )
-    file_handler.setFormatter(fmt)
-    file_handler.setLevel(logging.DEBUG)
-
     root = logging.getLogger("vast_rag")
     root.setLevel(logging.DEBUG)
     root.addHandler(console)
-    root.addHandler(file_handler)
+    if write_file:
+        log_dir = config.data_path / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.handlers.RotatingFileHandler(
+            log_dir / "vast-rag.log", maxBytes=10 * 1024 * 1024, backupCount=5,
+        )
+        file_handler.setFormatter(fmt)
+        file_handler.setLevel(logging.DEBUG)
+        root.addHandler(file_handler)
 
 
 # ---------------------------------------------------------------------------
@@ -107,8 +104,9 @@ def create_server(config: Config) -> tuple[Server, DocumentIndexer]:
             types.Tool(
                 name="search_docs",
                 description=(
-                    "Search indexed documentation using semantic similarity. "
-                    "Returns the most relevant document chunks for a query."
+                    "Search indexed documentation using hybrid vector and keyword retrieval. "
+                    "When no version or multiple versions are named, report differences between the returned version groups. "
+                    "Unversioned sources are labeled separately."
                 ),
                 inputSchema={
                     "type": "object",
@@ -121,6 +119,10 @@ def create_server(config: Config) -> tuple[Server, DocumentIndexer]:
                             "type": "string",
                             "enum": ["vast-data", "general-tech"],
                             "description": "Filter by document category (optional)",
+                        },
+                        "version": {
+                            "type": "string",
+                            "description": "Optional platform version, such as 5.5. Overrides query inference.",
                         },
                         "n_results": {
                             "type": "integer",
@@ -162,6 +164,9 @@ def create_server(config: Config) -> tuple[Server, DocumentIndexer]:
                             "enum": ["vast-data", "general-tech"],
                             "description": "Which collection to search in",
                         },
+                        "source_path": {"type": "string", "description": "Exact corpus-relative path"},
+                        "offset": {"type": "integer", "minimum": 0, "default": 0},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 10},
                     },
                     "required": ["source_file", "category"],
                 },
@@ -176,11 +181,11 @@ def create_server(config: Config) -> tuple[Server, DocumentIndexer]:
     ) -> list[types.TextContent]:
         try:
             if name == "search_docs":
-                return _handle_search(indexer, arguments)
+                return await asyncio.to_thread(_handle_search, indexer, arguments)
             elif name == "list_collections":
-                return _handle_list_collections(indexer)
+                return await asyncio.to_thread(_handle_list_collections, indexer)
             elif name == "get_document":
-                return _handle_get_document(indexer, arguments)
+                return await asyncio.to_thread(_handle_get_document, indexer, arguments)
             else:
                 return [types.TextContent(type="text", text=f"Unknown tool: {name}")]
         except Exception as e:
@@ -199,25 +204,35 @@ def _handle_search(indexer: DocumentIndexer, args: dict) -> list[types.TextConte
     category = args.get("category")
     n_results = args.get("n_results", 5)
 
-    query_embedding = indexer.embedding_service.encode_text(query)
-    results = indexer.vector_store.search(
-        query_embedding=query_embedding,
-        category=category,
-        n_results=n_results,
-    )
-
-    if not results:
-        return [types.TextContent(type="text", text="No results found.")]
+    explicit = args.get("version")
+    requested = requested_versions(query, explicit)
+    try:
+        results = indexer.search(query, category, n_results, version=explicit)
+    except UnavailableVersionError as exc:
+        return [types.TextContent(type="text", text=str(exc))]
 
     output = []
-    for i, r in enumerate(results, 1):
-        entry = (
-            f"**[{i}] {r.source}** (score: {r.score:.3f}, category: {r.category})\n"
-            f"{r.text}\n"
+    if len(requested) > 1:
+        available = indexer.vector_store.indexed_versions(category)
+        output.extend(f"Requested version {version} is unavailable."
+                      for version in requested if version not in available)
+    if not results:
+        output.append("No results found.")
+        return [types.TextContent(type="text", text="\n".join(output))]
+
+    grouped = {}
+    for i, result in enumerate(results, 1):
+        source = result.source_path or result.source
+        page = f" p.{result.page}" if result.page else ""
+        grouped.setdefault(result.version, []).append(
+            f"**[{i}] {source}{page}** (score: {result.score:.3f}, version: {result.version})\n"
+            f"{result.text}\n"
         )
-        if r.page:
-            entry = f"**[{i}] {r.source} p.{r.page}** (score: {r.score:.3f})\n{r.text}\n"
-        output.append(entry)
+    if len(requested) != 1:
+        output.append("Compare the evidence and report differences between the version groups below. "
+                      "Keep unversioned evidence separate.")
+    for label, entries in grouped.items():
+        output.append(f"### {label}\n\n" + "\n---\n".join(entries))
 
     return [types.TextContent(type="text", text="\n---\n".join(output))]
 
@@ -240,7 +255,10 @@ def _handle_get_document(indexer: DocumentIndexer, args: dict) -> list[types.Tex
     source_file = args["source_file"]
     category = args["category"]
 
-    doc = indexer.vector_store.get_document_by_source(source_file, category)
+    doc = indexer.vector_store.get_document_by_source(
+        args.get("source_path") or source_file, category,
+        offset=args.get("offset", 0), limit=args.get("limit", 10),
+    )
     if doc is None:
         return [types.TextContent(type="text", text=f"Document '{source_file}' not found in {category}.")]
 
@@ -260,23 +278,20 @@ async def _deferred_indexing(indexer: DocumentIndexer, config: Config) -> None:
     block the async event loop.
     """
     try:
-        if config.docs_path.exists():
-            logger.info("Running deferred document indexing...")
-            loop = asyncio.get_running_loop()
-            stats = await loop.run_in_executor(None, indexer.index_directory)
-            logger.info(
-                f"Initial indexing: {stats['indexed']} indexed, "
-                f"{stats['skipped']} skipped, {stats['errors']} errors"
-            )
-        else:
-            logger.warning(f"Docs path does not exist: {config.docs_path}")
-
-        # Start file watcher
+        if not indexer.vector_store.writable:
+            logger.info("Another process owns the index; serving read-only")
+            return
+        if not config.docs_path.is_dir():
+            logger.warning("Docs path does not exist: %s", config.docs_path)
+            return
+        # Register first so changes during the initial scan are reconciled.
         try:
             indexer.start_watching()
-            logger.info("File watcher started")
-        except Exception as e:
-            logger.warning(f"Could not start file watcher: {e}")
+        except Exception:
+            logger.exception("Could not start file watcher")
+        stats = await asyncio.to_thread(indexer.index_directory)
+        logger.info("Initial indexing: %s indexed, %s skipped, %s errors",
+                    stats["indexed"], stats["skipped"], stats["errors"])
 
     except asyncio.CancelledError:
         logger.info("Deferred indexing cancelled")
@@ -287,13 +302,12 @@ async def _deferred_indexing(indexer: DocumentIndexer, config: Config) -> None:
 async def main() -> None:
     """Run the VAST RAG MCP server."""
     config = get_config()
-    configure_logging(config)
+    app, indexer = create_server(config)
+    configure_logging(config, write_file=indexer.vector_store.writable)
 
     logger.info("Starting VAST RAG MCP server")
     logger.info(f"Docs path: {config.docs_path}")
     logger.info(f"Data path: {config.data_path}")
-
-    app, indexer = create_server(config)
 
     # Serve over stdio — start listening FIRST so the MCP handshake
     # completes before heavy indexing work begins.

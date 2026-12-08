@@ -23,7 +23,7 @@ class Config(BaseModel):
 
     # Embedding
     embedding_model: str = Field(default="BAAI/bge-base-en-v1.5")
-    batch_size: int = Field(default=32, ge=1, le=128)
+    batch_size: int = Field(default=16, ge=1, le=128)
     embedding_dimension: int = Field(default=768)
 
     # File watching

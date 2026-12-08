@@ -31,32 +31,18 @@ class EmbeddingService:
 
         logger.info(f"Loading embedding model: {model_name}")
         self._model = SentenceTransformer(model_name)
-        self._cache: dict[str, np.ndarray] = {}
+        self._cache: dict[str | tuple[str, str, str], np.ndarray] = {}
 
         # Get embedding dimension from model
         self.embedding_dim = self._model.get_sentence_embedding_dimension()
         logger.info(f"Model loaded. Embedding dimension: {self.embedding_dim}")
 
-    def encode_text(self, text: str) -> np.ndarray:
-        """Encode a single text into an embedding vector.
-
-        Args:
-            text: Text to encode
-
-        Returns:
-            Embedding vector as numpy array
-        """
-        # Check cache first
-        if text in self._cache:
-            return self._cache[text]
-
-        # Encode text
-        embedding = self._model.encode(text, convert_to_numpy=True)
-
-        # Cache the result
-        self._add_to_cache(text, embedding)
-
-        return embedding
+    def encode_text(self, text: str, *, query_prefix: str = "") -> np.ndarray:
+        """Encode a query with a cache namespace separate from documents."""
+        key = ("query", query_prefix, text)
+        if key not in self._cache:
+            self._add_to_cache(key, self._model.encode(query_prefix + text, convert_to_numpy=True))
+        return self._cache[key]
 
     def encode_batch(self, texts: list[str]) -> list[np.ndarray]:
         """Encode multiple texts in batches.
@@ -113,7 +99,7 @@ class EmbeddingService:
 
         return list(zip(chunks, embeddings))
 
-    def _add_to_cache(self, text: str, embedding: np.ndarray) -> None:
+    def _add_to_cache(self, text: str | tuple[str, str, str], embedding: np.ndarray) -> None:
         """Add embedding to cache with LRU eviction.
 
         Args:

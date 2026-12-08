@@ -20,6 +20,14 @@ class MarkdownParser(BaseParser):
 
         content = file_path.read_text(encoding="utf-8")
 
+        content = re.sub(
+            r"(?m)^> ## Documentation Index[ \t]*\r?\n"
+            r"> Fetch the complete documentation index at: https?://[^\s]+/llms\.txt[ \t]*\r?\n"
+            r"> Use this file to discover all available pages before exploring further\.[ \t]*(?:\r?\n|$)",
+            "",
+            content,
+        )
+
         # Extract section headers
         sections = self._extract_sections(content)
 

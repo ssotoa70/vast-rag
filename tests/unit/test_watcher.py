@@ -184,3 +184,23 @@ def test_file_watcher_ignores_directories():
 
     # Should not call callback for directories
     callback.assert_not_called()
+
+
+def test_delete_and_move_publish_tombstones(event_handler, tmp_path):
+    from threading import Event
+    from watchdog.events import FileDeletedEvent, FileMovedEvent
+
+    done = Event()
+    records = []
+
+    def callback(path, kind, category):
+        records.append((path, kind))
+        if len(records) == 3:
+            done.set()
+
+    event_handler.callback = callback
+    old, new, other = (tmp_path / name for name in ("old.md", "new.md", "other.md"))
+    event_handler.on_moved(FileMovedEvent(str(old), str(new)))
+    event_handler.on_deleted(FileDeletedEvent(str(other)))
+    assert done.wait(2)
+    assert records == [(old, "deleted"), (new, "created"), (other, "deleted")]

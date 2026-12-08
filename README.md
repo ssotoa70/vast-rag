@@ -14,6 +14,15 @@
 
 A production-ready MCP (Model Context Protocol) server that provides fast, local semantic search over technical documentation using ChromaDB and sentence-transformers. This system enables Claude and other AI tools to access your complete documentation repository with natural language queries, all without any external API calls.
 
+## What's new in v1.1.0
+
+- **Version-aware search**: name a VAST release to scope results, or leave it out to see them grouped by version.
+- **Hybrid retrieval**: vector similarity plus SQLite FTS5 keyword search.
+- **Less noise**: near-identical pages are collapsed and index pages rank lower.
+- **Safer indexing**: single writer, read-only secondary sessions, protection against accidental index wipes.
+
+Upgrading builds a new index. See the [release notes](RELEASE_v1.1.md).
+
 ## What is Local RAG?
 
 Local RAG combines **Retrieval-Augmented Generation (RAG)** with the **Model Context Protocol (MCP)** to create a local, self-contained semantic search system. Unlike traditional keyword-based search, Local RAG understands the semantic meaning of your queries and documents, finding relevant information even when exact keywords don't match.
@@ -53,7 +62,7 @@ graph TD
     subgraph "Query Pipeline"
         K["🎯 User Query"]
         L["🔀 Query Embedding<br/>(same model)"]
-        M["🔎 ChromaDB Similarity Search<br/>(L2 distance → 0-1 score)"]
+        M["🔎 Vector + FTS5 Search<br/>(reciprocal rank fusion)"]
         N["📋 Result Aggregation<br/>(with metadata)"]
     end
 
@@ -69,7 +78,7 @@ graph TD
     end
 
     subgraph "Storage Locations"
-        T["~/.claude/rag-data/<br/>chroma/ (database)<br/>logs/ (rotating)<br/>model-cache/ (embeddings)"]
+        T["~/.claude/rag-data/<br/>v2/ (Chroma, SQLite, hashes)<br/>logs/ (writer)"]
     end
 
     A -->|monitors| B
@@ -109,7 +118,7 @@ The indexing pipeline automatically discovers, processes, and indexes documents 
 
 #### 1. File Watcher (watchdog)
 
-The system uses the `watchdog` library to monitor `~/projects/RAG/` for file system events. When a new document is added or modified, the watcher immediately triggers the parsing pipeline. This enables live-reload functionality—documents are searchable within seconds of being added to the directory.
+The system uses the `watchdog` library to monitor `~/projects/RAG/` for file system events. The session that holds the writer lock watches for adds, edits, moves, and deletions. Secondary sessions read published revisions from SQLite and do not start a watcher.
 
 The file watcher tracks all file system events and filters for supported document formats (PDF, Markdown, HTML, DOCX, plain text, and common code files).
 
@@ -129,7 +138,7 @@ Each parser returns a `ParsedDocument` object containing the full text content a
 
 Raw documents can be very large—a single PDF might contain 100+ pages. The semantic chunker divides documents into manageable chunks optimized for semantic search. The chunker uses the following strategy:
 
-- **Token-based sizing**: Uses tiktoken to count actual tokens. Each chunk is approximately 500 tokens (roughly 300-400 words, depending on language).
+- **Token-based sizing**: Uses the BGE tokenizer, including special tokens. The default cap is 500 tokens.
 - **Overlap for context**: Each chunk overlaps with the previous by 50 tokens, ensuring that semantic boundaries don't split related concepts across chunks.
 - **Metadata preservation**: Each chunk retains its source file, section information, and page number (if available).
 
@@ -148,7 +157,7 @@ The embedding service uses the BAAI/bge-base-en-v1.5 model to convert text chunk
 Key design choices:
 
 - **Lazy loading**: The model is only downloaded and loaded when first needed (either during indexing or the first query). This keeps startup time fast.
-- **Batch processing**: Embeddings are computed in batches of 32 chunks by default, balancing memory usage and speed.
+- **Batch processing**: Embeddings are computed in batches of 16 chunks by default, balancing memory usage and speed.
 - **Automatic caching**: Downloaded models are cached in `~/.claude/rag-data/model-cache/` to avoid re-downloading on subsequent runs.
 
 #### 6. Dual Collection Storage (ChromaDB)
@@ -168,26 +177,7 @@ This dual design provides these benefits:
 
 When a user asks Claude a question that could benefit from searching your documentation, Claude invokes the `search_docs` MCP tool.
 
-#### 1. Query Embedding
-
-The user's query is embedded using the same BAAI/bge-base-en-v1.5 model that was used to embed documents. This ensures that queries and documents exist in the same vector space, making direct distance comparisons meaningful.
-
-#### 2. Semantic Search in ChromaDB
-
-The query vector is compared against all document chunk vectors using L2 distance (Euclidean distance). ChromaDB performs this search efficiently, returning the top-N most similar chunks.
-
-ChromaDB returns raw distance values; these are converted to similarity scores using the formula: `similarity = 1 / (1 + distance)`. This converts distances in the range [0, ∞) to similarity scores in the range (0, 1], where 1 indicates perfect match and values close to 0 indicate dissimilarity.
-
-#### 3. Result Aggregation and Ranking
-
-Search results are returned in order of similarity score (highest first). Each result includes:
-
-- **Text content**: The actual chunk of text, providing the answer or relevant information.
-- **Source file**: The original document filename for citation.
-- **Page number**: The page within the PDF (if available), for quick reference.
-- **Section**: Extracted section heading (if the source document has hierarchical structure).
-- **Similarity score**: The computed 0-1 similarity metric (for transparency and filtering).
-- **Category**: Whether the source document is in vast-data or general-tech collection.
+The BGE model encodes queries with its retrieval instruction and documents without it. Search combines vector similarity and SQLite FTS5 keyword matches using reciprocal rank fusion, with at most two chunks per document. FTS5 receives individually quoted terms. Queries made entirely of punctuation use vector search. Results cite corpus-relative paths and retain page or section metadata when available. Hybrid scores are ranks combined across retrieval methods, not similarity percentages.
 
 ### Logging and Observability
 
@@ -199,30 +189,16 @@ The Local RAG MCP server exposes three core tools that Claude and other MCP clie
 
 ### search_docs
 
-Performs semantic search across indexed documents.
+Performs hybrid (vector and keyword) search across indexed documents.
 
 **Parameters:**
 - `query` (string, required): The search query in natural language. Examples: "How do I optimize VastDB queries?", "What is the VAST Data Engine architecture?", "Memory management in distributed systems"
 - `category` (string, optional): Filter results to a specific collection. Valid values: `"vast-data"`, `"general-tech"`, or omit for all collections.
 - `n_results` (integer, optional): Number of results to return. Default: 5. Maximum: 20.
+- `version` (string, optional): A platform release such as `"5.5"`, or `"unversioned"`. Overrides the release inferred from the query.
 
-**Returns:** Array of search results, each containing:
-```json
-{
-  "text": "The chunk of text matching your query...",
-  "source": "vdb-optimization.pdf",
-  "score": 0.87,
-  "category": "vast-data",
-  "page": 42,
-  "section": "Query Execution Planning"
-}
-```
+**Returns:** Formatted text grouped by version. Each result shows its corpus-relative source path, page when available, rank-fusion score, version label and text. A requested version with no documents is reported as unavailable.
 
-**Example Usage (via Claude):**
-```
-"Search the VAST documentation for information about query optimization.
-Use the search_docs tool with category='vast-data' to find relevant content."
-```
 
 ### list_collections
 
@@ -251,21 +227,10 @@ Retrieves full metadata and information about a specific indexed document.
 - `source_file` (string, required): The filename or path of the document (as returned by search_docs).
 - `category` (string, required): The collection containing the document (`"vast-data"` or `"general-tech"`).
 
-**Returns:** Document metadata object (first matching chunk):
-```json
-{
-  "id": "vdb-architecture.pdf_chunk_0",
-  "source": "vdb-architecture.pdf",
-  "text": "First chunk of text from the document...",
-  "metadata": {
-    "source_file": "vdb-architecture.pdf",
-    "category": "vast-data",
-    "chunk_index": 0
-  }
-}
-```
-
-**Purpose:** Allows users to examine a complete document or verify that a specific source file is indexed.
+Optional parameters are `source_path` for exact corpus-relative selection,
+`offset` (default 0), and `limit` (default 10, maximum 20). Returns ordered
+`chunks` plus `next_offset` when another page exists. An ambiguous basename
+returns candidate paths. A path match takes precedence.
 
 ## Project Structure
 
@@ -286,7 +251,7 @@ vast-rag/
 │   │
 │   ├── core/
 │   │   ├── __init__.py
-│   │   ├── chunker.py                 # SemanticChunker (tiktoken, 500 tokens)
+│   │   ├── chunker.py                 # SemanticChunker (BGE token budget)
 │   │   ├── embeddings.py              # EmbeddingService (bge-base-en-v1.5)
 │   │   ├── hash_index.py              # FileHashIndex (SHA-256 change detection)
 │   │   ├── vector_store.py            # ChromaDBManager (dual collections)
@@ -351,7 +316,7 @@ vast-rag/
 
 **types.py** — Shared data structures. Defines ParsedDocument (raw parsed content), DocumentChunk (semantic chunk with metadata), SearchResult (what's returned to users), and CollectionStats (metadata about collections).
 
-**core/chunker.py** — Implements semantic chunking using tiktoken for accurate token counting. Respects token limits and overlap settings.
+**core/chunker.py** — Implements chunking using the embedding model tokenizer. Respects token limits and overlap settings.
 
 **core/embeddings.py** — Manages the embedding model lifecycle (lazy loading, batching, caching). Provides methods to embed queries and documents.
 
@@ -376,12 +341,26 @@ Set these in your shell, `.env` file, or through Claude Desktop's configuration:
 | Variable | Default | Purpose |
 |----------|---------|--------|
 | `RAG_DOCS_PATH` | `~/projects/RAG` | Source directory where documents are located |
-| `RAG_DATA_PATH` | `~/.claude/rag-data` | Directory for ChromaDB, logs, and cached models |
+| `RAG_DATA_PATH` | `~/.claude/rag-data` | Root for the v2 index and writer logs |
 | `RAG_CHUNK_SIZE` | `500` | Target tokens per chunk |
 | `RAG_CHUNK_OVERLAP` | `50` | Overlap tokens between consecutive chunks |
 | `RAG_EMBEDDING_MODEL` | `BAAI/bge-base-en-v1.5` | Hugging Face model for embeddings |
-| `RAG_BATCH_SIZE` | `32` | Batch size for embedding computation |
+| `RAG_BATCH_SIZE` | `16` | Batch size for embedding computation |
 | `RAG_LOG_LEVEL` | `INFO` | Logging level (DEBUG, INFO, WARNING, ERROR) |
+
+### Rebuild and rollback
+
+For a full rebuild, choose a fresh RAG_DATA_PATH and point one writer at the
+corpus. Wait for initial indexing and verify search before pointing clients at
+that data root. A v2 index from the vector-only checkpoint gets its FTS5 index
+backfilled automatically by the first hybrid writer, without re-embedding.
+If a secondary session starts before that backfill, restart it after the
+writer finishes. Restart a secondary session to make it eligible to take over
+after the writer exits.
+
+For rollback to the pre-v2 release, restore its executable and its original
+RAG_DATA_PATH. The old top-level chroma_db and .file_hashes.json remain available.
+Rebuild in a fresh root when changing model or chunking settings.
 
 ### Directory Structure
 
@@ -389,14 +368,13 @@ After deployment, the following directories are created:
 
 ```
 ~/.claude/rag-data/
-├── chroma/                            # ChromaDB database directory
-│   ├── vast-data/                     # vast-data collection
-│   └── general-tech/                  # general-tech collection
-├── logs/
-│   └── vast-rag.log                   # Rotating log file (10MB, 5 backups)
-├── model-cache/                       # Downloaded embedding models
-│   └── models--BAAI--bge-base-en-v1.5/
-└── hash-index.json                    # SHA-256 hashes of indexed documents
+├── v2/
+│   ├── chroma_db/                     # Writer vector index
+│   ├── fts.sqlite                     # Published chunks, reader vectors and lexical index
+│   ├── file_hashes.json               # Export of published file hashes
+│   └── writer.lock
+└── logs/
+    └── vast-rag.log
 
 ~/projects/RAG/
 ├── vast-data/                         # VAST product documentation
@@ -589,7 +567,7 @@ pytest tests/ -vv -s
 
 **Special Characters in Filenames**: Documents with certain Unicode characters in filenames may not index correctly. Use ASCII or common Unicode characters for filenames.
 
-**ChromaDB Persistence**: The system stores embeddings in ChromaDB with local file persistence. Migrating between machines requires copying the `~/.claude/rag-data/chroma/` directory.
+**ChromaDB Persistence**: The system stores embeddings in ChromaDB with local file persistence. For migration, stop the writer and copy the complete v2 directory so both stores describe the same published data.
 
 ## Requirements
 
@@ -613,7 +591,6 @@ Core dependencies are listed in `pyproject.toml`:
 - **pdfplumber** >= 0.9.0 — PDF parsing (fallback)
 - **BeautifulSoup4** >= 4.12.0 — HTML parsing
 - **python-docx** >= 0.8.11 — DOCX parsing
-- **tiktoken** >= 0.5.0 — Token counting for chunking
 - **watchdog** >= 3.0.0 — File system monitoring
 - **python-dotenv** >= 1.0.0 — Environment variable loading
 - **pydantic-settings** >= 2.0 — Configuration from env vars
