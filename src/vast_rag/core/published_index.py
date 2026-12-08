@@ -24,6 +24,7 @@ CATEGORIES = ("vast-data", "general-tech")
 RRF_RANK_CONSTANT = 60
 CANDIDATE_MULTIPLIER = 4
 MAX_CHUNKS_PER_DOCUMENT = 2
+ISSUE_NUMBER = re.compile(r"\bORION-(\d+)\b", re.I)
 
 
 def lexical_query(text: str) -> str:
@@ -232,6 +233,12 @@ class PublishedIndex:
                                else f"Requested versions {label} are unavailable")
                     raise UnavailableVersionError(f"{message}. Indexed versions: {available}.")
                 excluded = tuple(sorted(versions - {*requested, "unversioned"}))
+            issues = ISSUE_NUMBER.findall(query_text or "") if self.hybrid else []
+            if issues:
+                # An issue number is a lookup: similar-looking passages are wrong answers.
+                phrases = " OR ".join(f'"orion {number}"' for number in dict.fromkeys(issues))
+                cited = self._lexical_search(db, phrases, category, n_results * CANDIDATE_MULTIPLIER, excluded)
+                return self._fuse([], cited, n_results)
             match = lexical_query(query_text) if self.hybrid and query_text else ""
             if not match:
                 return self._dense_search(db, query_embedding, category, n_results, excluded)

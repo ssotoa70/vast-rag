@@ -13,6 +13,7 @@
 ### Hybrid retrieval
 - Vector similarity and SQLite FTS5 keyword search, combined with reciprocal rank fusion, with at most two chunks per document. Exact flags, error codes and identifiers are now found reliably.
 - Queries use the BGE retrieval instruction.
+- A query naming an `ORION-` issue number returns only passages that cite it, or no results if none do.
 
 ### Less noise
 - Near-identical Markdown pages are collapsed into one result.
